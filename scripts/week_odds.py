@@ -234,6 +234,20 @@ def season_odds(season, ld, raw_root, sproj):
     played_weeks = sorted({e[0] for lst in mw["teams"].values() for e in lst
                            if e[0] < ps})
     sched_weeks = sorted(int(k) for k in (mw.get("schedule") or {}) if int(k) < ps)
+    # THE PLAYOFF WEEKS, PRICED FOR THE SEASON SIM ONLY (Max, 2026-12-01). A
+    # title run is a path: round one is played in week `ps`, the semifinal the
+    # week after, the final the week after that, and a roster is not the same
+    # team in each (the last NFL byes fall before the bracket, injuries return).
+    # So each round's week gets the same line an upcoming regular-season week
+    # gets, best projected lineup included, and season_sim prices a round on
+    # its own week. They never enter `weeks`: the bracket's pairings are not
+    # known, so there is no matchup to quote. Only while the title is open,
+    # which is also what keeps today's projections off a finished season.
+    n_po = int((league.get("settings") or {}).get("playoff_teams") or 6)
+    po_weeks = ([ps + i for i in range(bracket_rounds(n_po))]
+                if title_open(load(raw_root / season / "winners_bracket.json"),
+                              bool(sched_weeks)) else [])
+    po_lines = {}
     # The earliest week ANY player has form in. The "is there prior form?" test
     # below is exactly `first_form < wk`, and hoisting it out of the week loop
     # replaces a full rescan of every player's every week — per priced week —
@@ -241,7 +255,7 @@ def season_odds(season, ld, raw_root, sproj):
     first_form = min((w for wks in form.values() for w in wks), default=None)
 
     out = {}
-    for wk in played_weeks + sched_weeks:
+    for wk in played_weeks + sched_weeks + po_weeks:
         prior = range(1, wk)
         # positional priors from the PRIOR window only — no lookahead
         by_pos = defaultdict(list)
@@ -395,6 +409,12 @@ def season_odds(season, ld, raw_root, sproj):
                         vs.append(dist(pid)[1] ** 2)
                 sides[rid] = (sum(mus), sum(vs), opp.get(rid))
 
+        if wk >= ps:
+            # a playoff week: kept beside the table, for the season sim
+            if any(mu > 0 for mu, _v, _o in sides.values()):
+                po_lines[wk] = {rid: (round(mu, 1), round(math.sqrt(var), 1))
+                                for rid, (mu, var, _o) in sides.items()}
+            continue
         # A WEEK WITH NO LINES IS NOT A FORECAST. With every starter at zero
         # both sides price at zero and win_prob returns a flat 50%, which
         # reads as a prediction rather than as the absence of one — the same
@@ -415,7 +435,9 @@ def season_odds(season, ld, raw_root, sproj):
             out[str(wk)] = wkout
     return {"meta": {"playoff_start": ps,
                      "model": "sum of starters ~ Normal; prior weeks only, no lookahead",
-                     "played": played_weeks, "projected": sched_weeks}, "weeks": out}
+                     "played": played_weeks, "projected": sched_weeks}, "weeks": out,
+            # internal: main() hands it to season_sim and does not write it
+            "po": po_lines}
 
 
 # ---------------------------------------------------------------------------
@@ -439,9 +461,51 @@ def first_round_byes(n_po):
     return size - n_po
 
 
-def run_bracket(field, seed_of, game):
+def bracket_rounds(n_po):
+    """How many rounds an `n_po`-team bracket takes, the final included: six
+    teams fill an eight-slot bracket, which is three."""
+    rounds, size = 0, 1
+    while size < n_po:
+        size *= 2
+        rounds += 1
+    return max(rounds, 1)
+
+
+def decided_games(wb):
+    """The elimination games a winners bracket has already settled, as
+    {frozenset((a, b)): winner}. Placement games (3rd, 5th) decide no title
+    and are left out; the final (p == 1) is an elimination game."""
+    out = {}
+    for g in wb or []:
+        if g.get("p") not in (None, 1) or g.get("w") is None:
+            continue
+        if g.get("t1") is None or g.get("t2") is None:
+            continue
+        out[frozenset((g["t1"], g["t2"]))] = g["w"]
+    return out
+
+
+def champion_decided(wb):
+    return any(g.get("p") == 1 and g.get("w") is not None for g in wb or [])
+
+
+def title_open(wb, season_open):
+    """Whether a title is still to be won: the regular season has weeks left,
+    or it is over and the bracket exists and has not crowned anyone. A
+    finished season with no bracket file says nothing either way and is
+    treated as closed."""
+    if champion_decided(wb):
+        return False
+    return season_open or bool(wb)
+
+
+def run_bracket(field, seed_of, game, on_round=None):
     """Play a Sleeper bracket down to its two finalists. `field` is in seed
     order, best first.
+
+    `on_round(n)` is called before each round's games, and once more with the
+    final's number before the finalists are returned, so a caller pricing each
+    round on its own week knows which one `game` is being asked about.
 
     RESEEDING EVERY ROUND, which is what this league's brackets have actually
     done: the survivors are re-sorted by seed, so the 1 seed always draws the
@@ -452,16 +516,22 @@ def run_bracket(field, seed_of, game):
     1-v-lowest and 2-v-higher, the same games in the same order."""
     alive = list(field)
     byes = first_round_byes(len(alive))
+    rnd = 1
     while len(alive) > 2:
+        if on_round:
+            on_round(rnd)
+        rnd += 1
         resting, playing = alive[:byes], alive[byes:]
         winners = [game(playing[i], playing[len(playing) - 1 - i])
                    for i in range(len(playing) // 2)]
         alive = sorted(resting + winners, key=lambda r: seed_of[r])
         byes = 0                                  # byes are a round-one thing
+    if on_round:
+        on_round(rnd)
     return alive[0], alive[1]
 
 
-def season_sim(mw, odds_weeks, league, seed=1):
+def season_sim(mw, odds_weeks, league, seed=1, po_lines=None, bracket=None):
     """Monte-Carlo the rest of the season off the same per-week lines.
 
     The standings as played so far are taken as given; every remaining
@@ -472,11 +542,26 @@ def season_sim(mw, odds_weeks, league, seed=1):
     rest through round one until the field fills a power of two, and every
     round RESEEDS, so the 1 seed always draws the lowest survivor. With six —
     this league — that is byes for seeds 1-2, then 3v6 and 4v5, then 1 against
-    the lower winner. Playoff strength is a team's mean projected week over
-    the remaining schedule, since no lineup exists for a week that far out.
+    the lower winner.
+
+    THE TITLE IS PRICED ON THE PATH (Max, 2026-12-01). `po_lines` is
+    {week: {rid: (mu, sd)}} for the playoff weeks, from season_odds: round one
+    is priced on week `ps`'s projected lineups, the semifinal on the next
+    week's and the final on the one after. A team's odds are then its own
+    road: whether it rests through round one, who the reseeded bracket hands
+    it, and what both rosters project to score that particular week. Without
+    a line for a round's week the old figure stands in, a team's mean
+    projected week over the remaining schedule.
+
+    AND IT RUNS THROUGH THE BRACKET. `bracket` is Sleeper's winners bracket.
+    Once the regular season is over the field is the final table and every
+    elimination game already decided is taken as played, so the odds keep
+    moving until someone has won it. This used to stop at the last regular
+    week, which is exactly when the title odds are the question.
 
     Returns {rid: {"playoff": p, "bye": p, "title": p, "final": p}}, or None
-    when the regular season is over (the bracket page owns that story).
+    once the title is decided, or when the regular season is over and there
+    is no bracket to carry it on.
     """
     ps = mw.get("playoff_start", 15)
     n_po = int((league.get("settings") or {}).get("playoff_teams") or 6)
@@ -510,10 +595,14 @@ def season_sim(mw, odds_weeks, league, seed=1):
             la, lb = line.get(str(a)), line.get(str(b))
             if la and lb:
                 remaining.append((a, b, la["mu"], la["sd"], lb["mu"], lb["sd"]))
-    if not remaining and len(played) >= ps - 1:
-        return None                                  # season over; bracket owns it
-    # playoff-week strength: the mean of each team's remaining projected weeks,
-    # falling back to its played average, then to the league mean
+    if champion_decided(bracket):
+        return None                                  # someone has won it
+    if not remaining and len(played) >= ps - 1 and not bracket:
+        return None                                  # season over, no bracket to run
+    decided = decided_games(bracket)
+    # the fallback playoff strength, for a round whose week has no line: the
+    # mean of each team's remaining projected weeks, then its played average,
+    # then the league mean
     strength = {}
     for r in rids:
         mus = [l[str(r)]["mu"] for l in odds_weeks.values() if str(r) in l and l[str(r)].get("proj")]
@@ -532,8 +621,20 @@ def season_sim(mw, odds_weeks, league, seed=1):
     made = {r: 0 for r in rids}; bye = {r: 0 for r in rids}
     final = {r: 0 for r in rids}; title = {r: 0 for r in rids}
 
+    po_lines = po_lines or {}
+    rnd = [1]
+
+    def on_round(n):
+        rnd[0] = n
+
+    def line(r):
+        return (po_lines.get(ps + rnd[0] - 1) or {}).get(r) or strength[r]
+
     def game(a, b):
-        sa, sb = strength[a], strength[b]
+        won = decided.get(frozenset((a, b)))
+        if won is not None:
+            return won
+        sa, sb = line(a), line(b)
         return a if rng.gauss(*sa) >= rng.gauss(*sb) else b
 
     for _ in range(SIMS):
@@ -551,7 +652,7 @@ def season_sim(mw, odds_weeks, league, seed=1):
         seed_of = {r: i + 1 for i, r in enumerate(field)}
         for r in field[:n_bye]:
             bye[r] += 1
-        f1, f2 = run_bracket(field, seed_of, game)
+        f1, f2 = run_bracket(field, seed_of, game, on_round)
         final[f1] += 1; final[f2] += 1
         title[game(f1, f2)] += 1
     return {str(r): {"playoff": round(made[r] / SIMS, 4), "bye": round(bye[r] / SIMS, 4),
@@ -604,15 +705,22 @@ def main():
         wks = got["weeks"]
         npro = sum(1 for v in wks.values() if any(r.get("proj") for r in v.values()))
         print(f"  {s}: {len(wks)} weeks ({len(wks) - npro} played, {npro} projected)")
-        # the season simulation rides the same lines; only while the regular
-        # season is still open — a finished one is the bracket's to tell
+        # the season simulation rides the same lines, through the bracket,
+        # until the title is decided
+        po = got.pop("po", None)
         sim = season_sim(load(ld / s / "matchups.json"), wks,
-                         load(raw_root / s / "league.json") or {})
+                         load(raw_root / s / "league.json") or {},
+                         po_lines=po,
+                         bracket=load(raw_root / s / "winners_bracket.json"))
         if sim:
             got["season"] = {"sims": SIMS, "teams": sim,
                              "model": "Monte Carlo over the remaining schedule on the same "
                                       "per-week lines; seeded wins then points; Sleeper "
-                                      "bracket with reseeding"}
+                                      "bracket with reseeding, each round priced on its "
+                                      "own week's projected lineups; decided playoff "
+                                      "games taken as played"}
+            if po:
+                got["season"]["rounds"] = sorted(po)
             top = max(sim.items(), key=lambda kv: kv[1]["title"])
             print(f"      season sim: {SIMS} runs, title favorite rid {top[0]} at "
                   f"{top[1]['title'] * 100:.1f}%")

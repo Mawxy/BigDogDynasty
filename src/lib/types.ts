@@ -116,11 +116,16 @@ export interface WeekOdds {
   }>>;
   /** the season simulation (week_odds.season_sim): Monte Carlo over the
    *  remaining schedule on the same lines, seeded wins-then-points, Sleeper
-   *  bracket with reseeding. Absent once the regular season is over — the
-   *  bracket owns that story — and in data built before 2026-09-02. */
+   *  bracket with reseeding. Since 2026-12-01 each bracket round is priced on
+   *  its own week's projected lineups, and the simulation runs on through the
+   *  playoffs with decided games taken as played. Absent once a champion is
+   *  crowned, and in data built before 2026-09-02. */
   season?: {
     sims: number; model: string;
     teams: Record<string, { playoff: number; bye: number; final: number; title: number }>;
+    /** the playoff weeks that had a line to price a round on; absent in data
+     *  built before 2026-12-01 */
+    rounds?: number[];
   };
 }
 

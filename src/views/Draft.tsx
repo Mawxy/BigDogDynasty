@@ -3,8 +3,10 @@ import { useNavigate, useParams } from "react-router-dom";
 import type { DraftPick, Drafts, Franchises, PickBucket, PickValues } from "../lib/types";
 import { useJson } from "../lib/useJson";
 import { fmt, fmtWar, sgn, sgnWar2 as sgnWar, warInk } from "../lib/stats";
-import { LEAGUE_TEAMS } from "../lib/league";
-import { useShellPath } from "../lib/context";
+import { LEAGUE_TEAMS, rosterSeasonOf } from "../lib/league";
+import { useLeague, useShellPath } from "../lib/context";
+import { useLeagueCaps } from "../lib/caps";
+import { useDraftOrder } from "../lib/useDraftOrder";
 import { buildHistory, type History } from "../lib/draftHistory";
 import DraftBoardGrid from "../components/DraftBoardGrid";
 import PickTable from "../components/PickTable";
@@ -93,7 +95,9 @@ interface TreeNode {
 export default function Draft() {
   const nav = useNavigate();
   const lp = useShellPath();
-  /** "returns" (the corpus analytics) or "history" (the draft boards) */
+  /** "returns" (the corpus analytics) or "history" (the draft boards: the
+   *  next draft as it stands, then every draft held). The chip reads "Draft
+   *  boards" since 2026-12-01; the route keeps its name so links still land. */
   const scope = useParams().sub === "history" ? "history" : "returns";
   // one nested table now: keys are "1" (round), "1E" (tier), "1.01" (slot)
   const [open, setOpen] = useState<Record<string, boolean>>({ "1": true });
@@ -382,7 +386,7 @@ export default function Draft() {
       <div className="screen-head">
         <span className="screen-title">Draft</span>
         {chip("Returns", "/draft", scope === "returns")}
-        {chip("History", "/draft/history", scope === "history")}
+        {chip("Draft boards", "/draft/history", scope === "history")}
         {scope === "returns" && (
           <span className="screen-note">
             {corpus && <><b>{corpus.picks.toLocaleString()}</b> picks analyzed, {corpus.classes} · </>}
@@ -394,7 +398,7 @@ export default function Draft() {
 
       {scope === "history" && (history
         ? <DraftBoards history={history} />
-        : <div className="empty">Loading draft history…</div>)}
+        : <div className="empty">Loading draft boards…</div>)}
 
       {scope === "returns" && corpus && <>
         {/* (a) WAR per season by round */}
@@ -650,9 +654,90 @@ export default function Draft() {
 /* -------------------------- the draft boards: one collapsible grid per draft */
 
 /**
+ * THE BOARD FOR THE DRAFT THAT HAS NOT HAPPENED (Max, 2026-12-01).
+ *
+ * The same grid as the boards below it, a row per round and a column per
+ * slot, but there are no players to put in it yet: the columns are the draft
+ * order as the season stands (lib/playoffPicture.draftOrder, the same order
+ * the League screen lists) and a cell says who holds that pick.
+ *
+ * It speaks the boards' own grammar. The header names the column's manager,
+ * the one whose finish sets the slot, and a cell only speaks up when SOMEBODY
+ * ELSE holds the pick, in the same amber line a history board uses for a pick
+ * another franchise made. An own pick is its label and nothing more, so the
+ * traded ones are what the eye finds.
+ *
+ * Renders nothing when there is no order to show: a league without future
+ * picks, or the stretch after a draft when the next one hangs on a season
+ * with no games in it.
+ */
+function UpcomingBoard() {
+  const { league } = useLeague();
+  const caps = useLeagueCaps();
+  const { season, order, holders, names } = useDraftOrder(rosterSeasonOf(league), caps.picks);
+  const [open, setOpen] = useState(true);
+  if (!order || season == null) return null;
+  const held = [...holders.keys()].sort((a, b) => a - b);
+  const rounds = held.length ? held : ROUNDS;
+  const mgr = (rid: number) =>
+    names.get(rid)?.manager?.trim() || names.get(rid)?.team || `Roster ${rid}`;
+  const team = (rid: number) => names.get(rid)?.team ?? `Roster ${rid}`;
+  const moved = rounds.reduce((n, rd) =>
+    n + order.slots.filter(s => (holders.get(rd)?.get(s.rid) ?? s.rid) !== s.rid).length, 0);
+  return (
+    <div>
+      <button type="button" className="band dband" aria-expanded={open}
+        onClick={() => setOpen(o => !o)}>
+        <span className="band-label">
+          <span className="caret" style={{ color: open ? "var(--acc)" : "var(--dim)" }}>
+            {open ? "▾" : "▸"}
+          </span>
+          {season} rookie draft
+        </span>
+        <span className="band-note">
+          {order.phase === "final" ? "Final order"
+            : order.phase === "playoffs" ? "Picks 1 to 6 set, the rest by playoff finish"
+            : "Order as the standings sit"}
+          {" · "}{moved} of {rounds.length * order.slots.length} picks traded
+        </span>
+      </button>
+      {open && <>
+        <TScroll box="dscroll" hint="The board scrolls sideways — twelve draft slots, one column each.">
+          <div className="dboard">
+            {order.slots.map(s => (
+              <div key={`o${s.slot}`} className="ownlbl" title={team(s.rid)}>{mgr(s.rid)}</div>
+            ))}
+            {rounds.map(rd => order.slots.map(s => {
+              const holder = holders.get(rd)?.get(s.rid) ?? s.rid;
+              const traded = holder !== s.rid;
+              const label = `${rd}.${String(s.slot).padStart(2, "0")}`;
+              return (
+                <div key={label} className={`dcell dnext${traded ? " moved" : ""}`}
+                  title={traded ? `${label}: ${team(holder)}, from ${team(s.rid)}` : `${label}: ${team(s.rid)}`}>
+                  <div className="pk"><span>{label}</span></div>
+                  {/* always a line, so a traded cell and an own one are the same height */}
+                  <div className="via">{traded ? mgr(holder) : "\u00a0"}</div>
+                </div>
+              );
+            }))}
+          </div>
+        </TScroll>
+        <div className="tnote screen">
+          Columns run in draft order: the six teams out of the playoffs by max PF, lowest
+          first, then the playoff teams by the round they lose in, max PF splitting two that
+          go out together. A name in a cell is the manager who holds that pick now. An empty
+          cell is still the column's own.
+        </div>
+      </>}
+    </div>
+  );
+}
+
+/**
  * The history scope: every draft as a collapsible Sleeper-style board (the
  * grid itself lives in components/DraftBoardGrid). Each band links to the
  * draft's own page for returns by year, its pick trades and value tables.
+ * The next draft's board leads it (UpcomingBoard).
  */
 function DraftBoards({ history }: { history: History }) {
   const nav = useNavigate();
@@ -663,6 +748,7 @@ function DraftBoards({ history }: { history: History }) {
 
   return (
     <div style={{ paddingTop: 26 }}>
+      <UpcomingBoard />
       {history.seasons.map(season => {
         const rows = history.rowsBy[season];
         const rookie = history.kindOf[season] === "rookie";

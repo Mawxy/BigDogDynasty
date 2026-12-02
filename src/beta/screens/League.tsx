@@ -13,6 +13,8 @@ import {
 import { useLeagueCaps } from "../../lib/caps";
 import { isSeasonSettled, ridOf, seasonRowOf, settledSeasons } from "../../lib/seasons";
 import { playedWeeks as playedRegWeeks, projectedRecord } from "../../lib/projRecord";
+import { basisLabel, eliminatedFromPlayoffs } from "../../lib/playoffPicture";
+import { useDraftOrder } from "../../lib/useDraftOrder";
 import { useProjWar1 } from "../../lib/useIndices";
 import { RouteLink } from "../../components/RouteLink";
 import PlayoffBracket from "../../components/PlayoffBracket";
@@ -1386,6 +1388,86 @@ function Standings({ rosterSeason }: { rosterSeason: string }) {
   );
 }
 
+/* ========================================================================
+   DRAFT ORDER — what the standings are worth next spring
+   ======================================================================== */
+
+/**
+ * Next year's rookie draft order, under the playoff race it falls out of
+ * (Max, 2026-12-01). The rule is lib/playoffPicture.draftOrder's: the six
+ * that miss pick first by max PF, lowest first; the six that make it pick by
+ * the round they went out in, max PF splitting two teams out in the same
+ * round, champion last.
+ *
+ * A row is the franchise whose FINISH sets the slot, because that is what the
+ * standings above can move. Who actually makes the pick is on its sub-line
+ * when the first-rounder has been traded: the slot is one team's season and
+ * another team's asset, and a reader needs both.
+ *
+ * The rule changes between picks 6 and 7, so the table carries a cut line
+ * there, the same device the playoff machine uses for the field.
+ */
+function DraftOrderBand({ rosterSeason }: { rosterSeason: string }) {
+  const betaPath = useBetaPath();
+  const { season, order, holders, teams, names, ready, error } = useDraftOrder(rosterSeason, true);
+  const byRid = useMemo(() => new Map((teams ?? []).map(t => [t.roster_id, t])), [teams]);
+  /* NO ORDER, NO BAND. Between a rookie draft and the first scored week the
+     next draft hangs on a season with no games in it; a band headed "Draft
+     order" over twelve teams sorted on 0-0 would be a claim about nothing. */
+  if (ready && !error && !order) return null;
+  const firsts = holders.get(1);
+  const nOut = order ? order.slots.filter(s => s.basis.kind === "out").length : 0;
+  return (
+    <>
+      <Band label={`Draft order${season != null ? ` · ${season}` : ""}`}
+        note={!order ? undefined
+          : order.phase === "final" ? "Final · lowest max PF first, then by round lost"
+          : order.phase === "playoffs" ? "Picks 1 to 6 are set · the rest by round lost, max PF breaks ties"
+          : "As it stands · out: lowest max PF first · in: by round lost"}
+        right={<ViewAll to={betaPath("/drafts/history")} label="Draft board →" />} />
+      {error ? <DataError what="The draft order didn't load" />
+        : !order ? <div className="empty">Loading…</div> : (
+        <table className="v3tbl lgx-grid lgx-wrap lgx-draft">
+          <thead>
+            <tr>
+              <th className="c sp">Pick</th>
+              <th className="t">Franchise</th>
+              {/* the screen's 18 / 18 / 20 grid: how the slot was earned, the
+                  record behind it, and the max PF that orders the first six
+                  and splits a round's losers */}
+              <th className="n" style={{ width: "18%" }}>Finish</th>
+              <th className="n" style={{ width: "18%" }}>W-L</th>
+              <th className="n" style={{ width: "20%" }}
+                title="Sleeper's potential points: the best lineup every week">Max PF</th>
+            </tr>
+          </thead>
+          <tbody>
+            {order.slots.map((s, i) => {
+              const t = byRid.get(s.rid);
+              const holder = firsts?.get(s.rid);
+              const traded = holder != null && holder !== s.rid;
+              return (
+                <TapRow key={s.rid} to={betaPath(`/team/${s.rid}`)}
+                  className={`${i % 2 ? "zebra" : ""}${i === nOut - 1 ? " cut" : ""}`}>
+                  <Spine rank={s.slot} />
+                  <IdCell name={names.get(s.rid)?.team ?? `Roster ${s.rid}`} sub={names.get(s.rid)?.manager}
+                    tags={traded ? [`1st to ${names.get(holder)?.manager ?? `roster ${holder}`}`] : undefined}
+                    to={betaPath(`/team/${s.rid}`)} />
+                  <td className="n"><span className="lgx-st">{basisLabel(s.basis)}</span></td>
+                  <td className="n">
+                    <span className="f">{t ? `${t.wins}-${t.losses}${t.ties ? `-${t.ties}` : ""}` : NUL}</span>
+                  </td>
+                  <td className="n"><span className="f hd">{s.maxPf != null ? fmt(s.maxPf, 1) : NUL}</span></td>
+                </TapRow>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+    </>
+  );
+}
+
 /** One power-rankings row. Everything on it prices the roster season: the
  *  lineup is year-one composite WAR, the record is what has already been won
  *  carried forward on the season simulation's own weekly lines. Nothing here
@@ -1598,6 +1680,15 @@ function CurrentView({ rosterSeason }: { rosterSeason: string }) {
     });
   }, [teams, war1, players, mw, lineup, oddsW]);
 
+  /* OUT OF IT (Max, 2026-12-01). The teams no set of results can put in the
+     playoffs (lib/playoffPicture), greyed and tagged on the race. This is
+     arithmetic on the records and the schedule, not the simulation's 0%: a
+     long shot the model never saw get in is still alive here, and stays lit
+     until it is actually done. */
+  const outRids = useMemo(
+    () => (teams && mw ? eliminatedFromPlayoffs(teams, mw) : new Set<number>()),
+    [teams, mw]);
+
   /* ---- the three mover modules -------------------------------------------
      Computed in `../movers` and shared with the Movers screen, so the five
      rows here are the head of exactly the list "View all" opens. */
@@ -1659,15 +1750,20 @@ function CurrentView({ rosterSeason }: { rosterSeason: string }) {
             </tr>
           </thead>
           <tbody>
-            {power.map((r, i) => (
+            {power.map((r, i) => {
+              /* an eliminated row goes quiet (`.lgx-out`) and says why on its
+                 sub-line; the tag stays at full strength so the reason reads */
+              const out = outRids.has(r.rid);
+              return (
               <TapRow key={r.rid} to={betaPath(`/team/${r.rid}`)}
-                className={i % 2 ? "zebra" : ""}>
+                className={`${i % 2 ? "zebra" : ""}${out ? " lgx-out" : ""}`}>
                 {/* ONE ACCENT, and the verdict above already spent it on this
                     franchise. The gold ordinal is the same claim in the same
                     color, not a second one; every other spine takes the
                     inactive rule. */}
                 <Spine rank={i + 1} top={i === 0} />
-                <IdCell name={r.team} sub={r.manager} to={betaPath(`/team/${r.rid}`)} />
+                <IdCell name={r.team} sub={r.manager} tags={out ? ["Eliminated"] : undefined}
+                  to={betaPath(`/team/${r.rid}`)} />
                 <td className="n lgx-desk"><span className="f">{r.rec ?? NUL}</span></td>
                 <td className="n">
                   <span className="f lgx-phone">{r.rec ?? NUL}</span>
@@ -1677,9 +1773,11 @@ function CurrentView({ rosterSeason }: { rosterSeason: string }) {
                       header above it says Proj, so the sub-line needn't. */}
                   <div className="idc-s r lgx-phone">{r.ppg != null ? `${fmt(r.ppg, 1)} ppg` : ""}</div>
                 </td>
-                {/* the odds, each with its fair percentage under the price */}
+                {/* the odds, each with its fair percentage under the price.
+                    An eliminated team gets no price at all: +50000 is still a
+                    bet, and there is none to make. */}
                 {(() => {
-                  const o = sim?.[String(r.rid)];
+                  const o = out ? undefined : sim?.[String(r.rid)];
                   return (
                     <>
                       <td className="n">
@@ -1694,10 +1792,14 @@ function CurrentView({ rosterSeason }: { rosterSeason: string }) {
                   );
                 })()}
               </TapRow>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       )}
+
+      {/* ---- 2a. next year's draft order (Max, 2026-12-01) ------------------ */}
+      {caps.picks && <DraftOrderBand rosterSeason={rosterSeason} />}
 
       {/* ---- 2b. the season's four positions (Max, 2026-09-08) --------------
           Most WAR at each position THIS season, off the roster season's own

@@ -1902,3 +1902,13 @@
   .v3.mf .mox-body, .v3.mf .plx-keylist, .v3.mf .trx-favor .drawer, .v3.mf .drawer { animation: none; }
   .v3.mf *, .v3.mf *::before, .v3.mf *::after { transition: none !important; }
 }
+
+/* ---- League: the draft order, and the race's eliminated rows (Max, 2026-12-01)
+   league.css draws these in the old engraved face; here they follow this
+   layer: sentence case, no tracking, the one family. The cut line under pick 6
+   is the playoff machine's, where the draft order's rule changes from max PF
+   to round lost. A tag never breaks mid-phrase: "1st to TimmySnipes" drops to
+   its own line whole rather than splitting after "to". */
+.v3.mf .lgx-draft tbody tr.cut td { border-bottom: 2px solid var(--rule-2); }
+.v3.mf .v3tbl td .lgx-st { font: 600 13px/1.2 var(--ui); letter-spacing: 0; text-transform: none; }
+.v3.mf .lgx-draft .idc-s .tg, .v3.mf tr.lgx-out .idc-s .tg { white-space: nowrap; }

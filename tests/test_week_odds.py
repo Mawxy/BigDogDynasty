@@ -16,9 +16,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from week_odds import (best_lineup, first_round_byes, pos_stats,   # noqa: E402
+from week_odds import (best_lineup, bracket_rounds, decided_games,   # noqa: E402
+                       first_round_byes, pos_stats,
                        run_bracket, season_odds, season_sim,
-                       snapshot_projections, snapshot_week)
+                       snapshot_projections, snapshot_week, title_open)
 from playoff_wpa import shrink                          # noqa: E402
 
 
@@ -551,6 +552,93 @@ class TestSeasonSim(unittest.TestCase):
             got = season_sim(*sim_inputs(n_teams=8, playoff_teams=n_po), seed=1)
             self.assertAlmostEqual(sum(t["title"] for t in got.values()), 1,
                                    places=2, msg=f"playoff_teams={n_po}")
+
+
+class TestTitleOnThePath(unittest.TestCase):
+    """The title is priced round by round on each round's own week, and the
+    simulation runs on through the bracket (Max, 2026-12-01)."""
+
+    def test_a_bracket_names_its_rounds_in_order_final_included(self):
+        for n, want in ((2, 1), (4, 2), (6, 3), (8, 3), (12, 4)):
+            self.assertEqual(bracket_rounds(n), want, n)
+        seen = []
+        field = list(range(1, 7))
+        run_bracket(field, {r: r for r in field}, min, seen.append)
+        self.assertEqual(seen, [1, 2, 3])
+
+    def test_a_round_is_priced_on_its_own_weeks_line(self):
+        """Team 1 is the weakest side on the regular-season lines. Give it a
+        runaway line in every playoff week and it becomes the favorite among
+        the seasons it gets in, which the flat strength could never say."""
+        mw, odds, lg = sim_inputs(n_teams=6)
+        flat = season_sim(mw, odds, lg, seed=1)
+        po = {wk: {r: ((400.0, 5.0) if r == 1 else (100.0 + r, 20.0))
+                   for r in range(1, 7)}
+              for wk in (SIM_PS, SIM_PS + 1, SIM_PS + 2)}
+        path = season_sim(mw, odds, lg, seed=1, po_lines=po)
+        self.assertLess(flat["1"]["title"], 0.2)
+        self.assertEqual(path["1"]["title"], 1.0)
+        # the regular season is untouched by a playoff line
+        self.assertEqual(flat["1"]["bye"], path["1"]["bye"])
+
+    def test_a_week_with_no_line_falls_back_to_the_flat_strength(self):
+        mw, odds, lg = sim_inputs()
+        self.assertEqual(season_sim(mw, odds, lg, seed=3),
+                         season_sim(mw, odds, lg, seed=3, po_lines={}))
+
+    def test_placement_games_decide_nothing(self):
+        wb = [{"r": 1, "t1": 3, "t2": 6, "w": 6, "l": 3},
+              {"r": 2, "t1": 1, "t2": 6, "w": None, "l": None},
+              {"r": 2, "p": 5, "t1": 3, "t2": 4, "w": 3, "l": 4},
+              {"r": 3, "p": 1, "t1": None, "t2": None, "w": None, "l": None}]
+        self.assertEqual(decided_games(wb), {frozenset((3, 6)): 6})
+
+    def test_the_title_is_open_until_someone_wins_it(self):
+        seeded = [{"r": 3, "p": 1, "t1": None, "t2": None, "w": None}]
+        won = [{"r": 3, "p": 1, "t1": 1, "t2": 2, "w": 2}]
+        self.assertTrue(title_open(None, True))       # mid-season, no bracket yet
+        self.assertTrue(title_open(seeded, False))    # playoffs under way
+        self.assertFalse(title_open(None, False))     # finished, nothing to run
+        self.assertFalse(title_open(won, False))
+        self.assertFalse(title_open(won, True))
+
+    def over(self):
+        """The regular season finished: no schedule left, team r scored 100+r
+        every week, so the field is 8, 6, 4, 2 on wins and then 7, 5 on points."""
+        return sim_inputs(played=(1, 2, 3), upcoming=())
+
+    def test_a_finished_regular_season_with_no_bracket_is_still_none(self):
+        mw, odds, lg = self.over()
+        self.assertIsNone(season_sim(mw, odds, lg))
+
+    def test_the_sim_runs_on_through_an_undecided_bracket(self):
+        mw, odds, lg = self.over()
+        wb = [{"r": 3, "p": 1, "t1": None, "t2": None, "w": None, "l": None}]
+        got = season_sim(mw, odds, lg, seed=1, bracket=wb)
+        self.assertEqual(sorted(r for r, t in got.items() if t["playoff"] == 1.0),
+                         ["2", "4", "5", "6", "7", "8"])
+        self.assertEqual({r for r, t in got.items() if t["bye"] == 1.0}, {"8", "6"})
+        self.assertAlmostEqual(sum(t["title"] for t in got.values()), 1, places=2)
+
+    def test_a_decided_playoff_game_is_taken_as_played(self):
+        """Seeds: 8, 6, 4, 2, 7, 5. Round one is 4 v 5 and 2 v 7. Say 5 and 7
+        won them: neither loser can reach the final in any season."""
+        mw, odds, lg = self.over()
+        wb = [{"r": 1, "t1": 4, "t2": 5, "w": 5, "l": 4},
+              {"r": 1, "t1": 2, "t2": 7, "w": 7, "l": 2},
+              {"r": 3, "p": 1, "t1": None, "t2": None, "w": None, "l": None}]
+        got = season_sim(mw, odds, lg, seed=1, bracket=wb)
+        self.assertEqual(got["4"]["final"], 0.0)
+        self.assertEqual(got["2"]["final"], 0.0)
+        self.assertGreater(got["5"]["final"], 0.0)
+        self.assertAlmostEqual(sum(t["final"] for t in got.values()), 2, places=2)
+
+    def test_a_crowned_champion_ends_it(self):
+        mw, odds, lg = self.over()
+        wb = [{"r": 3, "p": 1, "t1": 8, "t2": 6, "w": 8, "l": 6}]
+        self.assertIsNone(season_sim(mw, odds, lg, bracket=wb))
+        # and mid-season data with a decided final is not simulated either
+        self.assertIsNone(season_sim(*sim_inputs(), bracket=wb))
 
 
 if __name__ == "__main__":
