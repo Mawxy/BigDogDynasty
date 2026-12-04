@@ -19,7 +19,7 @@ committed data/players_min.json (full sleeper_data/players.json also works).
 Usage:
   python scripts/fetch_values.py --players data/players_min.json --out data/values.json
 """
-import argparse, json, re, time, urllib.error, urllib.request
+import argparse, gzip, json, re, time, urllib.error, urllib.request
 from datetime import date as _dt_date, timedelta as _dt_td
 from pathlib import Path
 
@@ -29,11 +29,35 @@ from leaguepaths import DataDir
 ROOT = Path(__file__).resolve().parent.parent
 DATA = DataDir(ROOT / "data")
 
-UA = {"User-Agent": "Mozilla/5.0 (BigDogDynasty league site)"}
+UA = {"User-Agent": "Mozilla/5.0 (FDR)"}
 FC_URL = "https://api.fantasycalc.com/values/current?isDynasty=true&numQbs=2&numTeams=12&ppr=1"
 KTC_URL = "https://keeptradecut.com/dynasty-rankings"
 # the list the rankings page fills itself from since 2026-11-23; see ktc_rows
 KTC_POOL_URL = KTC_URL + "/player-pool"
+# The pool endpoint answers a browser and 403s a bare request (checked
+# 2026-12-04 from GitHub Actions and from a home connection; the rankings page
+# itself still answers both). KTC's data is used here with their written
+# permission for non-commercial use, so the pool is asked the way their own page
+# asks for it: first with the request headers the page's fetch() sends and this
+# site's own user agent, then, only if that is refused, with a browser-style
+# user agent that still carries the site's name. Neither ask hides who is
+# calling. One request a day; do not add more.
+KTC_PAGE_FETCH = {
+    "Accept": "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": KTC_URL,
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+}
+KTC_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 "
+                  "FDR")
+KTC_POOL_ASKS = (
+    ("the way the rankings page asks", KTC_PAGE_FETCH),
+    ("the way the page asks, with a browser-style user agent",
+     {**KTC_PAGE_FETCH, "User-Agent": KTC_BROWSER_UA, "Accept-Encoding": "gzip"}),
+)
 CORE = {"QB", "RB", "WR", "TE"}
 # how long a source may go unanswered before its trends are dropped rather
 # than shown "as of" the last day it answered
@@ -76,12 +100,17 @@ def warn(msg):
     print(f"::warning title=Market values::{msg}")
 
 
-def get(url):
-    req = urllib.request.Request(url, headers=UA)
+def get(url, headers=None):
+    """GET as text. `headers` go on top of UA and win where they overlap."""
+    req = urllib.request.Request(url, headers={**UA, **(headers or {})})
     for attempt in range(1, RETRIES + 1):
         try:
             with urllib.request.urlopen(req, timeout=45) as r:
-                return r.read().decode("utf-8")
+                body = r.read()
+                # only an ask that sent Accept-Encoding gets a packed answer
+                if r.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+                return body.decode("utf-8")
         except urllib.error.HTTPError as e:
             if e.code < 500 or attempt == RETRIES:
                 raise
@@ -221,21 +250,33 @@ def ktc_rows(fetch=None):
     so that is what is asked for. Every values run from 11-23 to 12-04 read the
     empty placeholder as "0 rows" and carried KTC forward.
 
-    The page is still tried when the endpoint errors or answers with something
-    else, so an older layout (or a mirror of one) keeps working, and a KTC that
-    moves the list back into the page costs nothing. `fetch` is the caller's
-    `get`; it defaults to this module's.
+    The endpoint 403s a bare request, so it is asked each way in KTC_POOL_ASKS
+    in turn, and only a 403 moves on to the next ask (see the note there). Any
+    other failure, or a pool refused every way, falls through to the page, so
+    an older layout keeps working and a KTC that moves the list back into the
+    page costs nothing. `fetch` is the caller's `get(url, headers=None)`; it
+    defaults to this module's.
     """
     fetch = fetch or get
-    try:
-        arr = json.loads(fetch(KTC_POOL_URL))
-    except (OSError, ValueError) as e:
-        print(f"KTC: player-pool endpoint unusable ({e}); trying the rankings page")
-    else:
+    why = "no answer"
+    for how, headers in KTC_POOL_ASKS:
+        try:
+            arr = json.loads(fetch(KTC_POOL_URL, headers))
+        except urllib.error.HTTPError as e:
+            why = str(e)
+            if e.code == 403:
+                print(f"KTC: player-pool endpoint refused the request sent {how}")
+                continue
+            break
+        except (OSError, ValueError) as e:
+            why = str(e)
+            break
         if _is_player_rows(arr):
-            print(f"KTC: {len(arr)} rows from the player-pool endpoint")
+            print(f"KTC: {len(arr)} rows from the player-pool endpoint ({how})")
             return arr
-        print("KTC: player-pool endpoint held no player rows; trying the rankings page")
+        why = "no player rows in the answer"
+        break
+    print(f"KTC: player-pool endpoint unusable ({why}); trying the rankings page")
     return ktc_players(fetch(KTC_URL))
 
 

@@ -33,7 +33,7 @@ two, nightly rows winning. Merging here is per-FIELD: a date's ktc and fc
 slots each fill only when empty, so the backfills can run in either order.
 Picks are keyed "pick:<season> Mid <round>", matching the nightly writer.
 """
-import argparse, json, re, sys, time, urllib.request
+import argparse, gzip, json, re, sys, time, urllib.request
 from pathlib import Path
 
 from fetch_values import ktc_rows, name_index, norm
@@ -51,10 +51,14 @@ BASE = "https://keeptradecut.com/dynasty-rankings"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 
-def get(url):
-    req = urllib.request.Request(url, headers=UA)
+def get(url, headers=None):
+    # same contract as fetch_values.get, which ktc_rows calls this in place of
+    req = urllib.request.Request(url, headers={**UA, **(headers or {})})
     with urllib.request.urlopen(req, timeout=45) as r:
-        return r.read().decode("utf-8")
+        body = r.read()
+        if r.headers.get("Content-Encoding") == "gzip":
+            body = gzip.decompress(body)
+        return body.decode("utf-8")
 
 
 ASSIGN_RE = re.compile(
