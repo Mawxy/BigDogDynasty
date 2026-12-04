@@ -44,7 +44,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # routes as everywhere else: values_history_deep.json is global, players_min.json
 # lives under the default league. A bare data/ root has no players_min.json.
 DATA = DataDir(ROOT / "data")
-UA = {"User-Agent": "Mozilla/5.0 (BigDogDynasty league site)"}
+UA = {"User-Agent": "Mozilla/5.0 (FDR)"}
 DELAY = 0.6                      # be a polite guest: ~600 pages in ~7 minutes
 BASE = "https://keeptradecut.com/dynasty-rankings"
 
