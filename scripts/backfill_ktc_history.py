@@ -36,7 +36,7 @@ Picks are keyed "pick:<season> Mid <round>", matching the nightly writer.
 import argparse, json, re, sys, time, urllib.request
 from pathlib import Path
 
-from fetch_values import ktc_players, name_index, norm
+from fetch_values import ktc_rows, name_index, norm
 from ioutil import write_json
 from leaguepaths import DataDir
 
@@ -240,7 +240,7 @@ def player_links():
     """(playerName, slug) for every ranked player, straight off the rankings
     page's own player array — names and slugs from the source of truth."""
     out = []
-    for row in ktc_players(get(BASE)):
+    for row in ktc_rows(get):
         slug = row.get("slug")
         if slug and row.get("position") in {"QB", "RB", "WR", "TE"}:
             out.append((row.get("playerName", ""), slug))
@@ -263,7 +263,7 @@ def main():
 
     if args.picks:
         hist = json.loads(Path(args.out).read_text(encoding="utf-8")) if Path(args.out).exists() else {}
-        mids = [(r["playerName"], r["slug"]) for r in ktc_players(get(BASE))
+        mids = [(r["playerName"], r["slug"]) for r in ktc_rows(get)
                 if r.get("slug") and re.match(r"^20\d\d Mid \d\w\w$", r.get("playerName", ""))]
         print(f"{len(mids)} mid-tier picks")
         n = 0
@@ -338,7 +338,7 @@ def main():
         sys.exit("need data/players_min.json or sleeper_data/players.json for the id join")
     idx = name_index(players_min)
     pos_of = {}
-    for row in ktc_players(get(BASE)):
+    for row in ktc_rows(get):
         if row.get("slug"):
             pos_of[row["slug"]] = row.get("position")
 

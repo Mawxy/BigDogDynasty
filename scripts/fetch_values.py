@@ -4,8 +4,10 @@ fetch_values.py — pull current dynasty market values into data/values.json.
 
 Sources:
   FantasyCalc  — public API, superflex/12-team/PPR, maps by sleeperId directly.
-  KeepTradeCut — no API; parses the playersArray embedded in their rankings
-                 page (superflex values), matched by normalized name+position.
+  KeepTradeCut — no API; reads the JSON player pool their rankings page loads
+                 (/dynasty-rankings/player-pool, superflex values), falling
+                 back to an array embedded in the page itself. Matched by
+                 normalized name+position.
                  Values courtesy of KeepTradeCut — attribution shown on site.
 
 Each source fails independently and gracefully: on error the previous
@@ -30,6 +32,8 @@ DATA = DataDir(ROOT / "data")
 UA = {"User-Agent": "Mozilla/5.0 (BigDogDynasty league site)"}
 FC_URL = "https://api.fantasycalc.com/values/current?isDynasty=true&numQbs=2&numTeams=12&ppr=1"
 KTC_URL = "https://keeptradecut.com/dynasty-rankings"
+# the list the rankings page fills itself from since 2026-11-23; see ktc_rows
+KTC_POOL_URL = KTC_URL + "/player-pool"
 CORE = {"QB", "RB", "WR", "TE"}
 # how long a source may go unanswered before its trends are dropped rather
 # than shown "as of" the last day it answered
@@ -154,39 +158,93 @@ def name_index(players):
             idx[key] = (pid, pref)
     return idx
 
-def ktc_players(html):
-    """The rankings page's player array, wherever KTC keeps it this month.
+def _is_player_rows(arr):
+    """A KTC player array: a non-empty list of dicts carrying superflexValues."""
+    return bool(isinstance(arr, list) and arr and isinstance(arr[0], dict)
+                and "superflexValues" in arr[0] and "playerName" in arr[0])
 
-    On 2026-09-08 KTC moved it out of the inline `var playersArray = [...]`
-    into a `<script id="ktc-players" type="application/json">` block that
-    the page then parses (`var playersArray = JSON.parse(document
-    .getElementById('ktc-players').textContent)`). The row shape did not
-    change — superflexValues.value / rank / tep / overall7DayTrend are all
-    still there — so the parser tries the JSON block first and falls back
-    to the old inline literal, and says which one it found.
+
+def ktc_players(html):
+    """The fullest player array embedded in a rankings page.
+
+    KTC has shipped the list three ways: an inline `var playersArray = [...]`
+    until 2026-09-08, then a `<script id="ktc-players" type="application/json">`
+    block, and since 2026-11-23 not in the page at all (see ktc_rows). The row
+    shape never changed, so the array is found by its CONTENT rather than by
+    name: every `= [` / `>[` in the page is tried with a JSON decoder, and the
+    LARGEST array whose rows carry superflexValues + playerName wins.
+
+    Largest, not first. Today's page still inlines teaser arrays of three to
+    five rows each (oneQBPlayers, superflexPlayers, the top-5 risers and
+    fallers) ahead of an empty `playersArray = []` placeholder. None of them is
+    the list, and the first of them must not be mistaken for it.
     """
     m = re.search(
         r"<script[^>]*\bid=[\"']ktc-players[\"'][^>]*>(.*?)</script>", html, re.S)
     if m:
-        arr = json.loads(m.group(1).strip())
-        print(f"KTC: {len(arr)} rows from the ktc-players JSON block")
-        return arr
-    m = re.search(r"var\s+playersArray\s*=\s*(\[.*?\]);", html, re.S)
-    if m:
-        arr = json.loads(m.group(1))
-        print(f"KTC: {len(arr)} rows from the inline playersArray")
-        return arr
-    raise RuntimeError("playersArray not found — KTC page layout changed "
-                       "(neither #ktc-players nor an inline literal)")
+        try:
+            arr = json.loads(m.group(1).strip())
+        except ValueError:
+            arr = None
+        if _is_player_rows(arr):
+            print(f"KTC: {len(arr)} rows from the ktc-players JSON block")
+            return arr
+    dec = json.JSONDecoder()
+    best, where = None, ""
+    for m in re.finditer(r"(?:=|>)\s*(\[)", html):
+        try:
+            arr, _ = dec.raw_decode(html, m.start(1))
+        except ValueError:
+            continue
+        if _is_player_rows(arr) and (best is None or len(arr) > len(best)):
+            name = re.search(r"([A-Za-z_$][\w$]*)\s*=\s*$",
+                             html[max(0, m.start(1) - 80):m.start(1)])
+            best = arr
+            where = f"the `{name.group(1)}` literal" if name else "an inline array"
+    if best is None:
+        raise RuntimeError("KTC player array not found — no array on the page "
+                           "carries superflexValues rows")
+    print(f"KTC: {len(best)} rows from {where}")
+    return best
+
+
+def ktc_rows(fetch=None):
+    """Every KTC player row: the player-pool endpoint, else the rankings page.
+
+    Since 2026-11-23 the rankings page no longer carries the list. It declares
+    `var playersArray = []` and fills it from a second request,
+    `ktcFetchPlayerPool('dynasty', playersVersion, ...)` in /early/dataCache.js,
+    which GETs /dynasty-rankings/player-pool: a plain JSON array of the same
+    rows (superflexValues.value / rank / tep / overall7DayTrend, picks as RDP).
+    The page's own `?v=<playersVersion>&sr=2` query only keys a browser cache;
+    the bare URL answers with the current pool and `Cache-Control: no-store`,
+    so that is what is asked for. Every values run from 11-23 to 12-04 read the
+    empty placeholder as "0 rows" and carried KTC forward.
+
+    The page is still tried when the endpoint errors or answers with something
+    else, so an older layout (or a mirror of one) keeps working, and a KTC that
+    moves the list back into the page costs nothing. `fetch` is the caller's
+    `get`; it defaults to this module's.
+    """
+    fetch = fetch or get
+    try:
+        arr = json.loads(fetch(KTC_POOL_URL))
+    except (OSError, ValueError) as e:
+        print(f"KTC: player-pool endpoint unusable ({e}); trying the rankings page")
+    else:
+        if _is_player_rows(arr):
+            print(f"KTC: {len(arr)} rows from the player-pool endpoint")
+            return arr
+        print("KTC: player-pool endpoint held no player rows; trying the rankings page")
+    return ktc_players(fetch(KTC_URL))
 
 
 def fetch_ktc(out, picks, players):
     """Returns how many players it matched; see MIN_MATCHED."""
     idx = name_index(players)
     tep_hits = [0]   # list so the row loop can bump it
-    html = get(KTC_URL)
     rows = []
-    for row in ktc_players(html):
+    for row in ktc_rows():
         pos = row.get("position")
         sf = row.get("superflexValues") or {}
         if pos not in CORE:

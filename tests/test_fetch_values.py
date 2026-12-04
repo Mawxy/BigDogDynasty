@@ -23,6 +23,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import date, timedelta
 from pathlib import Path
 from unittest import mock
@@ -207,13 +208,99 @@ KTC_GOOD = [ktc_row("Josh Allen", "QB", 9500), ktc_row("Bijan Robinson", "RB", 8
             ktc_row("2027 Mid 1st", "RDP", 6100)]
 
 
+class TestKtcLayouts(unittest.TestCase):
+    """ktc_players finds the array by its rows, whatever KTC names it."""
+
+    ROWS = [ktc_row("Josh Allen", "QB", 9500), ktc_row("Bijan Robinson", "RB", 8500)]
+
+    def parse(self, html):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fetch_values.ktc_players(html)
+
+    def test_json_block(self):
+        self.assertEqual(self.parse(ktc_page(self.ROWS)), self.ROWS)
+
+    def test_old_inline_literal(self):
+        html = f"<script>var playersArray = {json.dumps(self.ROWS)};</script>"
+        self.assertEqual(self.parse(html), self.ROWS)
+
+    def test_a_teaser_array_does_not_shadow_the_list(self):
+        # The live page inlines 3-to-5-row teasers (oneQBPlayers, top5Risers...)
+        # ahead of everything else. First-match returned one of those.
+        html = (f"<script>var oneQBPlayers = {json.dumps(self.ROWS[:1])};"
+                "var playersArray = []; var ids = [1, 2];</script>"
+                f"<script>var everyone = {json.dumps(self.ROWS)};</script>")
+        self.assertEqual(self.parse(html), self.ROWS)
+
+    def test_no_player_rows_raises(self):
+        with self.assertRaises(RuntimeError):
+            self.parse("<script>var playersArray = []; var x = [1];</script>")
+
+
+def ktc_teaser_page(rows):
+    """The rankings page since 2026-11-23: teasers and an empty placeholder,
+    with the list itself behind /dynasty-rankings/player-pool."""
+    return (f"<script>var oneQBPlayers = {json.dumps(rows[:1])};</script>"
+            "<script>var playersVersion = '2612041611-7c3eb28456ddfef7';\n"
+            "var playersArray = [];\n"
+            "var ktcPoolReady = ktcFetchPlayerPool('dynasty', playersVersion, null)"
+            ".then(function (pool) { playersArray = pool; });</script>")
+
+
+def http_404(url):
+    return urllib.error.HTTPError(url, 404, "Not Found", None, None)
+
+
+class TestKtcRows(unittest.TestCase):
+    """ktc_rows asks the player-pool endpoint first and the page second."""
+
+    ROWS = TestKtcLayouts.ROWS
+
+    def rows(self, answers):
+        """answers: url -> payload or Exception. Returns (rows, urls asked)."""
+        asked = []
+
+        def fetch(url):
+            asked.append(url)
+            got = answers[url]
+            if isinstance(got, Exception):
+                raise got
+            return got
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fetch_values.ktc_rows(fetch), asked
+
+    def test_the_pool_endpoint_answers_alone(self):
+        rows, asked = self.rows({fetch_values.KTC_POOL_URL: json.dumps(self.ROWS)})
+        self.assertEqual(rows, self.ROWS)
+        self.assertEqual(asked, [fetch_values.KTC_POOL_URL])
+
+    def test_an_erroring_endpoint_falls_back_to_the_page(self):
+        rows, asked = self.rows({
+            fetch_values.KTC_POOL_URL: http_404(fetch_values.KTC_POOL_URL),
+            fetch_values.KTC_URL: ktc_page(self.ROWS)})
+        self.assertEqual(rows, self.ROWS)
+        self.assertEqual(asked, [fetch_values.KTC_POOL_URL, fetch_values.KTC_URL])
+
+    def test_an_endpoint_without_player_rows_falls_back_to_the_page(self):
+        for junk in ("[]", "<html>moved</html>", json.dumps({"players": []})):
+            rows, _ = self.rows({fetch_values.KTC_POOL_URL: junk,
+                                 fetch_values.KTC_URL: ktc_page(self.ROWS)})
+            self.assertEqual(rows, self.ROWS)
+
+
 class MainCase(unittest.TestCase):
     """main() end to end, network stubbed. Holds no tests of its own."""
 
-    def run_main(self, fc=None, ktc=None, prev=None, hist=None):
-        """main() end to end on fixtures. fc/ktc: a payload, or an Exception."""
+    def run_main(self, fc=None, ktc=None, prev=None, hist=None, pool=None):
+        """main() end to end on fixtures. fc/ktc: a payload, or an Exception.
+        ktc is the rankings PAGE; pool is the player-pool endpoint, which 404s
+        unless given, so page-only fixtures exercise the fallback."""
         def fake_get(url):
-            got = fc if url == fetch_values.FC_URL else ktc
+            if url == fetch_values.KTC_POOL_URL:
+                got = http_404(url) if pool is None else pool
+            else:
+                got = fc if url == fetch_values.FC_URL else ktc
             if isinstance(got, Exception):
                 raise got
             return got
@@ -403,6 +490,30 @@ class TestPriceExpiry(MainCase):
         self.assertNotIn("expired past", log)
 
 
+class TestKtcPoolEndToEnd(MainCase):
+    """THE 2026-11-23 OUTAGE. The page kept an empty `playersArray = []` and
+    moved the list behind a second request; twelve days of runs read the
+    placeholder as 0 rows and carried KTC forward."""
+
+    def test_the_teaser_page_prices_from_the_pool(self):
+        log = self.run_main(json.dumps(FC_GOOD), ktc_teaser_page(KTC_GOOD), self.PREV,
+                            pool=json.dumps(KTC_GOOD))
+        v = self.values()
+        self.assertEqual(v["sources"], ["FantasyCalc", "KeepTradeCut"])
+        self.assertEqual(v["players"]["1"]["ktc"], 9500)
+        self.assertEqual(v["picks"]["ktc"], [["2027 Mid 1st", 6100]])
+        self.assertNotIn("::warning", log)
+
+    def test_the_teaser_page_alone_still_counts_as_failed(self):
+        """Endpoint gone, page holds one teaser row: the floor must reject it."""
+        log = self.run_main(json.dumps(FC_GOOD), ktc_teaser_page(KTC_GOOD), self.PREV)
+        v = self.values()
+        self.assertEqual(v["sources"], ["FantasyCalc"])
+        self.assertEqual(v["players"]["1"]["ktc"], 7000)      # carried
+        self.assertIn("::warning", log)
+        self.assertIn("player-pool endpoint unusable", log)
+
+
 class TestBackfillPaths(unittest.TestCase):
     """The hand-run backfill still parsed the inline playersArray KTC dropped on
     2026-09-08, and read players_min.json from a directory that has none."""
@@ -417,7 +528,7 @@ class TestBackfillPaths(unittest.TestCase):
         self.assertEqual(links, [("Josh Allen", "josh-allen")])
 
     def test_it_shares_fetch_values_parser(self):
-        self.assertIs(backfill_ktc_history.ktc_players, fetch_values.ktc_players)
+        self.assertIs(backfill_ktc_history.ktc_rows, fetch_values.ktc_rows)
 
     def test_the_two_files_it_touches_route_correctly(self):
         data = backfill_ktc_history.DATA
